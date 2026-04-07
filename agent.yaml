@@ -1,0 +1,269 @@
+Descriptor:
+  Name: PhishingTriageAndManagement
+  DisplayName: Phishing Response & Remediation
+  Description: >-
+    Executes remediation actions for phishing emails confirmed as true positive
+    by Microsoft's built-in Phishing Triage agent. Purges the email from all
+    affected company mailboxes, blocks the sender and domain in the Microsoft
+    Defender Tenant Allow/Block List, and submits the threat sample to Microsoft
+    for cross-tenant protection.
+  Prerequisites:
+    - Microsoft Defender for Office 365 Plan 2 (EmailEvents Advanced Hunting table required for blast radius discovery)
+    - Entra ID app registration with Mail.ReadWrite.All, SecurityEvents.ReadWrite.All, and ThreatSubmission.ReadWrite.All Graph permissions
+  SupportedAuthTypes:
+    - None
+
+
+SkillGroups:
+
+  # ============================================================
+  # KQL — Blast radius discovery
+  # Finds all mailboxes that received the confirmed phishing email
+  # so the remediation agent knows which mailboxes to purge.
+  # ============================================================
+  - Format: KQL
+    Skills:
+
+      - Name: FindSimilarEmailsAcrossAllMailboxes
+        DisplayName: Find All Mailboxes That Received the Phishing Email
+        Description: >-
+          Searches all company mailboxes in Defender Advanced Hunting for emails
+          from the confirmed malicious sender domain, optionally filtered by
+          subject. Returns every recipient email address, how many copies they
+          received, the first and last seen timestamps, and the Network Message
+          IDs. Use this to establish the full list of mailboxes that need to be
+          purged before running remediation.
+        Inputs:
+          - Name: SenderDomain
+            Description: >-
+              The confirmed malicious sender domain from the triage verdict.
+              Example: evil-domain.com
+            Required: true
+          - Name: Subject
+            Description: >-
+              Optional subject line to narrow results to the specific campaign.
+              Example: Your account has been suspended
+            Required: false
+          - Name: HoursToLookBack
+            Description: >-
+              Number of hours to search back in email logs. Default is 72.
+              Example: 72
+            Required: false
+        Settings:
+          Target: Defender
+          Template: |-
+            let lookback = tolong('{{HoursToLookBack}}');
+            let effectiveLookback = iif(isnull(lookback) or lookback <= 0, 72, lookback);
+            let subjectFilter = '{{Subject}}';
+            EmailEvents
+            | where Timestamp > ago(effectiveLookback * 1h)
+            | where SenderMailFromDomain =~ '{{SenderDomain}}'
+                 or SenderFromAddress endswith strcat('@', '{{SenderDomain}}')
+            | where isempty(subjectFilter) or Subject has subjectFilter
+            | summarize
+                EmailCount        = count(),
+                FirstSeen         = min(Timestamp),
+                LastSeen          = max(Timestamp),
+                UniqueSubjects    = make_set(Subject, 10),
+                NetworkMessageIds = make_set(NetworkMessageId, 100)
+              by RecipientEmailAddress
+            | sort by EmailCount desc
+
+  # ============================================================
+  # API — Graph remediation operations
+  # Spec hosted at the OpenApiSpecUrl below.
+  # Skills generated (by operationId):
+  #   SearchEmailsInMailbox
+  #   PurgeEmailFromMailbox
+  #   SubmitEmailThreatReport
+  #   BlockSenderInTenantAllowBlockList
+  # ============================================================
+  - Format: API
+    Settings:
+      OpenApiSpecUrl: https://gist.githubusercontent.com/JC-NBROWN/f5909f74fcc8c901d319bd89a833abc4/raw/41c45b676ce59716c5495a244a6752a5bd57c331/gistfile1.txt
+      EndpointUrl: https://graph.microsoft.com
+
+  # ============================================================
+  # AGENT — Remediation orchestrator
+  # Accepts the confirmed TP verdict from Microsoft's built-in
+  # Phishing Triage agent and executes all response actions.
+  # ============================================================
+  - Format: AGENT
+    Skills:
+
+      - Name: PhishingRemediationActions
+        DisplayName: Execute Phishing Remediation — Purge & Block
+        Description: >-
+          Executes remediation for a phishing email that has been confirmed as a
+          true positive by Microsoft's built-in Phishing Triage agent. Purges the
+          email from every affected company mailbox, blocks the sender address and
+          domain in the Microsoft Defender Tenant Allow/Block List, and submits the
+          confirmed threat to Microsoft. Requires the analyst to pass in the triage
+          verdict details and explicitly confirm the action before anything is executed.
+        Inputs:
+          - Name: TriageVerdict
+            Description: >-
+              The verdict and summary from Microsoft's Phishing Triage agent.
+              Paste the triage output directly. The agent will extract the sender
+              address, domain, subject, and affected user details from this.
+            Required: true
+          - Name: SenderAddress
+            Description: >-
+              The confirmed malicious sender email address from the triage verdict.
+              Example: attacker@evil-domain.com
+            Required: true
+          - Name: SenderDomain
+            Description: >-
+              The confirmed malicious sender domain to block.
+              Example: evil-domain.com
+            Required: true
+          - Name: Subject
+            Description: >-
+              The subject line of the confirmed phishing email.
+              Example: ACTION REQUIRED: Verify your account
+            Required: false
+          - Name: ConfirmAction
+            Description: >-
+              Analyst confirmation that the triage verdict has been reviewed and
+              remediation is approved. Must be the exact string CONFIRMED to proceed.
+              Not required in dry run mode.
+            Required: false
+          - Name: DryRun
+            Description: >-
+              Set to true to run in dry run mode. The agent will discover affected
+              mailboxes using real Defender data and report exactly what actions it
+              would take, without executing any purge, block, or threat submission
+              calls. Use this to validate the agent during testing before API
+              permissions have been configured. Default is false.
+            Required: false
+        Settings:
+          Model: gpt-4o
+          Instructions: |-
+            You are executing a phishing remediation workflow based on a confirmed
+            true positive verdict from Microsoft's Phishing Triage agent.
+
+            ── DRY RUN CHECK ───────────────────────────────────────────────────────────
+            If DryRun is "true":
+              → Inform the analyst:
+                "⚠️ DRY RUN MODE — No actions will be taken. This run will discover
+                affected mailboxes using live Defender data and report exactly what
+                would happen in a live remediation. No emails will be purged, no
+                senders will be blocked, and no threat reports will be submitted."
+              → Proceed to Step 1 only, then skip to the Dry Run Summary.
+
+            ── SAFETY CHECK ────────────────────────────────────────────────────────────
+            If DryRun is not "true" and ConfirmAction is not exactly "CONFIRMED":
+              → Tell the analyst: "Remediation is blocked. Set ConfirmAction to
+                CONFIRMED after reviewing the triage verdict to proceed. To test
+                without taking action, set DryRun to true."
+              → Stop. Do not continue.
+
+            Review the TriageVerdict to confirm it states a TRUE POSITIVE before
+            proceeding. If the verdict is FALSE POSITIVE or INCONCLUSIVE, stop and
+            inform the analyst that remediation should not be executed.
+
+            ── STEP 1: DISCOVER AFFECTED MAILBOXES ─────────────────────────────────────
+            → Call FindSimilarEmailsAcrossAllMailboxes with SenderDomain and Subject.
+            → Collect all RecipientEmailAddress values from the results.
+            → Report: "Found [count] affected mailboxes."
+
+            ── DRY RUN SUMMARY (skip Steps 2-5 if DryRun is true) ──────────────────────
+            If DryRun is "true", present this summary and stop:
+
+              DRY RUN COMPLETE — NO ACTIONS TAKEN
+              ─────────────────────────────────────
+              Affected mailboxes found:  [count]
+              Mailboxes that would be purged:
+                [list each RecipientEmailAddress]
+
+              Actions that would execute in a live run:
+              • PURGE email from each of the [count] mailboxes above
+              • BLOCK sender address [SenderAddress] in Tenant Allow/Block List
+              • BLOCK sender domain [SenderDomain] in Tenant Allow/Block List
+              • SUBMIT threat sample to Microsoft Threat Intelligence
+
+              To execute for real: re-run with DryRun omitted and ConfirmAction set
+              to CONFIRMED (requires Graph API permissions to be configured).
+
+            ── STEP 2: PURGE FROM ALL AFFECTED MAILBOXES ───────────────────────────────
+            For each affected mailbox:
+              → Call SearchEmailsInMailbox with the RecipientEmailAddress, filtering
+                by the sender address or subject to retrieve the Graph message ID.
+              → Call PurgeEmailFromMailbox with the RecipientEmailAddress and the
+                retrieved message ID.
+              → Track successes and failures separately.
+            Report: "Purged from [success] mailboxes. [failure] failures."
+            List any failed mailboxes so the analyst can follow up manually.
+
+            ── STEP 3: BLOCK THE SENDER ────────────────────────────────────────────────
+            → Call BlockSenderInTenantAllowBlockList with:
+                action: Block
+                entries:
+                  - value: [SenderAddress] with note "Confirmed phishing TP — Security Copilot remediation"
+                  - value: [SenderDomain] with note "Confirmed phishing domain — Security Copilot remediation"
+            → Report: "Sender [SenderAddress] and domain [SenderDomain] blocked in TABL."
+
+            ── STEP 4: SUBMIT THREAT INTELLIGENCE ──────────────────────────────────────
+            → Call SubmitEmailThreatReport with the SenderAddress, Subject, and the
+              message URI from one of the successfully purged mailboxes.
+            → Report: "Threat sample submitted to Microsoft."
+
+            ── STEP 5: REMEDIATION SUMMARY ─────────────────────────────────────────────
+            Present a concise summary:
+
+              REMEDIATION COMPLETE
+              ─────────────────────
+              Mailboxes purged:   [count]
+              Purge failures:     [count] (list if any)
+              Sender blocked:     [SenderAddress]
+              Domain blocked:     [SenderDomain]
+              Threat submitted:   Yes / No
+
+              RECOMMENDED FOLLOW-UP:
+              • Notify affected users that a phishing email has been removed from
+                their mailbox and the sender has been blocked.
+              • If the triage verdict noted any URL clicks or user interaction,
+                initiate an account compromise review for those users.
+              • Log this remediation against the original phishing report ticket.
+        ChildSkills:
+          - FindSimilarEmailsAcrossAllMailboxes
+          - SearchEmailsInMailbox
+          - PurgeEmailFromMailbox
+          - BlockSenderInTenantAllowBlockList
+          - SubmitEmailThreatReport
+        Interfaces:
+          - Agent
+        SuggestedPrompts:
+          - Title: Dry run — preview remediation without taking action
+            Prompt: >-
+              The Microsoft Phishing Triage agent has confirmed a true positive.
+              Sender: {{SenderAddress}}, domain: {{SenderDomain}},
+              subject: {{Subject}}. DryRun: true.
+            Personas:
+              - Analyst
+            IsStarterAgent: true
+          - Title: Execute live remediation
+            Prompt: >-
+              The Microsoft Phishing Triage agent has confirmed a true positive.
+              Sender: {{SenderAddress}}, domain: {{SenderDomain}},
+              subject: {{Subject}}. ConfirmAction: CONFIRMED.
+            Personas:
+              - Analyst
+
+
+AgentDefinitions:
+
+  - Name: PhishingTriageAndManagementAgent
+    DisplayName: Phishing Response & Remediation
+    Description: >-
+      Executes remediation for phishing emails confirmed as true positive by
+      Microsoft's built-in Phishing Triage agent. Purges the email from all
+      affected mailboxes and blocks the sender in the Tenant Allow/Block List.
+    Publisher: Security Operations Team
+    Product: Phishing Triage & Management
+    RequiredSkillsets:
+      - PhishingTriageAndManagement
+    Triggers:
+      - Name: Default
+        DefaultPeriodSeconds: 0
+        ProcessSkill: PhishingTriageAndManagement.PhishingRemediationActions
